@@ -1,0 +1,68 @@
+namespace djcore
+
+priv fn reply_with(names: Vec<str>, code: u8) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_str(mut b, "peer")
+    b.push_u32_le(1)
+    b.push_u32_le(names.len().to_u32())
+    for n in names {
+        b.push_byte(code)
+        put_str(mut b, n)
+        b.push_u64_le(9_000_000)
+        put_str(mut b, "")
+        b.push_u32_le(1)
+        b.push_u32_le(0)
+        b.push_u32_le(320)
+    }
+    put_bool(mut b, true)
+    b.push_u32_le(1000)
+    b.push_u32_le(2)
+    b.into_vec()
+}
+
+test "a reply keeps supported files only" {
+    let packed = std.compress.deflate.deflate_zlib(reply_with(["m\\a.mp3", "m\\b.wav", "m\\c.flac.exe", "m\\d.aif"], 1))
+    let .Some(r) = parse_reply(packed) else { fail std.NotFound {} }
+    assert r.offered == 4 && r.tracks.len() == 2
+    assert r.tracks[0].bitrate == .Some(320) && r.tracks[0].slot_free && r.tracks[0].queue == 2
+}
+
+test "empty and malformed replies" {
+    let .Some(r) = parse_reply(std.compress.deflate.deflate_zlib(reply_with([], 1))) else { fail std.NotFound {} }
+    assert r.tracks.is_empty()
+    assert parse_reply(b"not zlib") is .None
+    assert parse_reply(b"") is .None
+    let whole = reply_with(["m\\a.mp3"], 1)
+    for n in 0..whole.len() {
+        let part = whole.view_of()[0..n].to_vec()
+        assert parse_reply(std.compress.deflate.deflate_zlib(part)) is .None
+    }
+}
+
+test "a search request has the documented layout" {
+    let e = Engine.new()
+    e.online = true
+    let ev = std.bytes.Bytes.new()
+    ev.push_byte(8)
+    put_str(mut ev, "Wizkid")
+    let _ = e.on(ev)
+    let want: Vec<u8> = b"\x1b\x00\x00\x00\x02\x00\x00\x00\x00\x12\x00\x00\x00\x1a\x00\x00\x00\x01\x00\x00\x00\x06\x00\x00\x00Wizkid"
+    assert e.out.view_range(0, want.len()).to_vec() == want
+}
+
+test "searches for our shares honour every word, exclusions and barred phrases" {
+    let shares: Vec<Share> = [
+        Share { path: "DJ\\Wizkid - Essence.mp3", size: 1, bitrate: 320, secs: 1 },
+        Share { path: "DJ\\Wizkid - Essence (Live).mp3", size: 1, bitrate: 320, secs: 1 },
+    ]
+    assert find_shares(shares, "WIZKID essence", [], 9).len() == 2
+    assert find_shares(shares, "wizkid -live", [], 9) == [0]
+    assert find_shares(shares, "wizkid davido", [], 9).is_empty()
+    assert find_shares(shares, "-live", [], 9).is_empty()
+    assert find_shares(shares, "wizkid", ["essence"], 9).is_empty()
+}
+
+test "latin-1 names from old clients stay readable" {
+    assert decode_text(b"Beyonc\xe9") == "Beyoncé"
+    assert decode_text(b"Beyonc\xc3\xa9") == "Beyoncé"
+}

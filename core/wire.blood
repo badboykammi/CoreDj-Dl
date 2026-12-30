@@ -1,0 +1,86 @@
+/// Soulseek's byte layout: little-endian integers, and strings as a u32 length then the bytes.
+/// Every reader answers `None` on short input, so a malformed message is dropped whole.
+namespace djcore
+
+pub fn put_bytes(mut b: std.bytes.Bytes, xs: [u8]) {
+    b.push_u32_le(xs.len().to_u32())
+    b.push_bytes(xs)
+}
+
+pub fn put_str(mut b: std.bytes.Bytes, s: str) {
+    b.push_u32_le(s.len().to_u32())
+    b.push_str(s)
+}
+
+pub fn put_bool(mut b: std.bytes.Bytes, x: bool) {
+    b.push_byte(if x { 1 } else { 0 })
+}
+
+pub fn get_bytes(mut r: std.bytes.Reader) -> Option<Vec<u8>> {
+    let n = r.u32_le()?
+    let xs = r.take(n.to_u64())?
+    .Some(xs.to_vec())
+}
+
+/// UTF-8, or Latin-1 for the old clients that still send it.
+pub fn decode_text(xs: [u8]) -> str {
+    if std.bytes.is_valid_utf8(xs) { return std.text.from_utf8_lossy(xs) }
+    let b = std.bytes.Bytes.with_capacity(xs.len() * 2)
+    for x in xs { let _ = b.push_scalar(x.to_u32()) }
+    b.into_str_lossy()
+}
+
+pub fn get_str(mut r: std.bytes.Reader) -> Option<str> {
+    let xs = get_bytes(mut r)?
+    .Some(decode_text(xs))
+}
+
+pub fn get_bool(mut r: std.bytes.Reader) -> Option<bool> {
+    let x = r.u8()?
+    .Some(x != 0)
+}
+
+/// A server or peer message: length, u32 code, body.
+pub fn frame(code: u32, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 8)
+    b.push_u32_le((body.len() + 4).to_u32())
+    b.push_u32_le(code)
+    b.push_bytes(body)
+    b.into_vec()
+}
+
+/// A peer-init or distributed message: length, u8 code, body.
+pub fn small_frame(code: u8, body: [u8]) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(body.len() + 5)
+    b.push_u32_le((body.len() + 1).to_u32())
+    b.push_byte(code)
+    b.push_bytes(body)
+    b.into_vec()
+}
+
+pub fn str_body(s: str) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_str(mut b, s)
+    b.into_vec()
+}
+
+pub fn u32_body(x: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(x)
+    b.into_vec()
+}
+
+/// 177 is the major version set aside for experimental clients, so this never poses as another app.
+/// The hash proves the login fields arrived intact; the protocol itself sends the password in clear.
+pub fn login_body(user: str, pass: str) -> Vec<u8> {
+    let both = user.clone()
+    both.push(pass)
+    let digest = std.crypto.md5(std.bytes.of_str(both))
+    let b = std.bytes.Bytes.new()
+    put_str(mut b, user)
+    put_str(mut b, pass)
+    b.push_u32_le(177)
+    put_str(mut b, std.enc.hex_str(digest))
+    b.push_u32_le(1)
+    b.into_vec()
+}

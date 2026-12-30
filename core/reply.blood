@@ -1,0 +1,150 @@
+/// Search replies: what other people offer us, and what we offer them.
+namespace djcore
+
+/// One peer's answer, holding only the tracks that passed the DJ filter.
+pub struct Reply {
+    pub user: str
+    pub token: u32
+    /// How many files the peer listed before filtering.
+    pub offered: u32
+    pub tracks: Vec<Track>
+}
+
+/// A file this device shares, under the name other people see.
+pub struct Share {
+    pub path: str
+    pub size: u64
+    pub bitrate: u32
+    pub secs: u32
+}
+
+const MAX_INFLATED: u64 = 33_554_432
+
+pub fn inflate(xs: [u8]) -> Option<Vec<u8>> {
+    (try std.compress.deflate.inflate_zlib(xs, std.compress.deflate.Options { max_out: MAX_INFLATED })).ok()
+}
+
+/// Parses a compressed search reply, dropping unsupported files as they are read.
+pub fn parse_reply(packed: [u8]) -> Option<Reply> {
+    let raw = inflate(packed)?
+    let r = std.bytes.Reader.new(raw)
+    let user = get_str(mut r)?
+    let token = r.u32_le()?
+    let offered = r.u32_le()?
+    let tracks: Vec<Track> = []
+    for _ in 0..offered {
+        let code = r.u8()?
+        let path_raw = get_bytes(mut r)?
+        let size = r.u64_le()?
+        let _ = get_bytes(mut r)?
+        let attrs = r.u32_le()?
+        let bitrate: Option<u32> = .None
+        let secs: Option<u32> = .None
+        let rate: Option<u32> = .None
+        let depth: Option<u32> = .None
+        for _ in 0..attrs {
+            let k = r.u32_le()?
+            let v = r.u32_le()?
+            if k == 0 { bitrate = .Some(v) }
+            if k == 1 { secs = .Some(v) }
+            if k == 4 { rate = .Some(v) }
+            if k == 5 { depth = .Some(v) }
+        }
+        let path = decode_text(path_raw)
+        if code != 0 && size > 0 {
+            if format_of(path) is .Some(format) {
+                tracks.push(Track { user: user.clone(), path: move path, raw: move path_raw, size, format, bitrate, secs, sample_rate: rate, bit_depth: depth })
+            }
+        }
+    }
+    let free = get_bool(mut r)?
+    let speed = r.u32_le()?
+    let queue = r.u32_le()?
+    for i in 0..tracks.len() {
+        tracks[i].slot_free = free
+        tracks[i].speed = speed
+        tracks[i].queue = queue
+    }
+    .Some(Reply { user: move user, token, offered, tracks: move tracks })
+}
+
+priv fn put_file(mut b: std.bytes.Bytes, name: str, s: Share) {
+    b.push_byte(1)
+    put_str(mut b, name)
+    b.push_u64_le(s.size)
+    put_str(mut b, "")
+    let n: u32 = (if s.bitrate > 0 { 1 } else { 0 }) + (if s.secs > 0 { 1 } else { 0 })
+    b.push_u32_le(n)
+    if s.bitrate > 0 {
+        b.push_u32_le(0)
+        b.push_u32_le(s.bitrate)
+    }
+    if s.secs > 0 {
+        b.push_u32_le(1)
+        b.push_u32_le(s.secs)
+    }
+}
+
+pub fn reply_body(me: str, token: u32, shares: Vec<Share>, hits: Vec<u64>, free: bool, queued: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    put_str(mut b, me)
+    b.push_u32_le(token)
+    b.push_u32_le(hits.len().to_u32())
+    for i in hits { put_file(mut b, shares[i].path, shares[i]) }
+    put_bool(mut b, free)
+    b.push_u32_le(0)
+    b.push_u32_le(queued)
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    std.compress.deflate.deflate_zlib(b)
+}
+
+/// Everything shared, grouped by folder, for a peer browsing this user.
+pub fn browse_body(shares: Vec<Share>) -> Vec<u8> {
+    let dirs: Map<str, Vec<u64>> = Map.new()
+    let order: Vec<str> = []
+    for i in 0..shares.len() {
+        let name = base_name(shares[i].path)
+        let cut = shares[i].path.len() - name.len()
+        let dir: str = shares[i].path[0..(if cut > 0 { cut - 1 } else { 0 })].clone()
+        let list: Vec<u64> = dirs.get(dir) ?? []
+        if list.is_empty() { order.push(dir.clone()) }
+        list.push(i)
+        dirs.insert(move dir, move list)
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(order.len().to_u32())
+    for d in order {
+        let list: Vec<u64> = dirs.get(d) ?? []
+        put_str(mut b, d)
+        b.push_u32_le(list.len().to_u32())
+        for i in list { put_file(mut b, base_name(shares[i].path), shares[i]) }
+    }
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    std.compress.deflate.deflate_zlib(b)
+}
+
+/// Shares whose path has every word of `query`, none of its `-words`, and no phrase the server bars.
+pub fn find_shares(shares: Vec<Share>, query: str, barred: Vec<str>, limit: u64) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    let q = std.text.ascii_lower_str(query)
+    let words = q.split(" ")
+    let wanted: u64 = 0
+    for w in words { if !w.is_empty() && !w.starts_with("-") { wanted += 1 } }
+    if wanted == 0 { return hits }
+    for i in 0..shares.len() {
+        if hits.len() >= limit { break }
+        let hay = std.text.ascii_lower_str(shares[i].path)
+        let ok = true
+        for w in words {
+            if w.is_empty() { continue }
+            if w.starts_with("-") {
+                if w.len() > 1 && hay.contains(w[1..w.len()]) { ok = false }
+            } else if !hay.contains(w) { ok = false }
+        }
+        for p in barred { if !p.is_empty() && hay.contains(p) { ok = false } }
+        if ok { hits.push(i) }
+    }
+    hits
+}

@@ -1,0 +1,79 @@
+namespace djcore
+
+/// The only formats the app ever shows.
+@derive(Copy, Eq, Show)
+pub enum Format {
+    Mp3
+    Flac
+    Aiff
+}
+
+pub fn Format.name(f: Format) -> str {
+    match f {
+        .Mp3 => "MP3"
+        .Flac => "FLAC"
+        .Aiff => "AIFF"
+    }
+}
+
+/// The last component of a remote path. Soulseek peers send Windows separators; accept both.
+pub fn base_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '\\' || c == '/' { start = i + 1 }
+    }
+    path[start..path.len()]
+}
+
+/// Decides by the final extension only, so `song.flac.exe` is an `exe`.
+pub fn format_of(path: str) -> Option<Format> {
+    let name = base_name(path)
+    let dot = name.len()
+    for i in 0..name.len() {
+        if name.byte(i) == '.' { dot = i }
+    }
+    if dot == 0 || dot >= name.len() { return .None }
+    let raw: str = name[dot + 1..name.len()].clone()
+    let ext = std.text.ascii_lower_str(raw)
+    match ext {
+        "mp3" => .Some(.Mp3)
+        "flac" => .Some(.Flac)
+        "aiff" | "aif" => .Some(.Aiff)
+        _ => .None
+    }
+}
+
+priv fn has_at(d: [u8], at: u64, want: [u8]) -> bool {
+    if d.len() < at + want.len() { return false }
+    for i in 0..want.len() {
+        if d[at + i] != want[i] { return false }
+    }
+    true
+}
+
+/// Checks the first downloaded bytes against the format the name claimed.
+/// Some taggers put an ID3 tag before FLAC data, so look past it. If `head` ends inside that tag
+/// the answer is `false`: an MP3 renamed to `.flac` must not pass on its tag alone.
+pub fn signature_matches(f: Format, head: [u8]) -> bool {
+    match f {
+        .Mp3 => has_at(head, 0, b"ID3") || is_mpeg_layer3(head)
+        .Flac => has_at(head, id3_len(head), b"fLaC")
+        .Aiff => has_at(head, 0, b"FORM") && (has_at(head, 8, b"AIFF") || has_at(head, 8, b"AIFC"))
+    }
+}
+
+/// Bytes taken by a leading ID3v2 tag (10-byte header, 28-bit size, optional footer), or 0.
+priv fn id3_len(d: [u8]) -> u64 {
+    if d.len() < 10 || !has_at(d, 0, b"ID3") { return 0 }
+    let size: u64 = 0
+    for i in 6..10 { size = size * 128 + (d[i] & 127).to_u64() }
+    let footer: u64 = if (d[5] & 16) != 0 { 10 } else { 0 }
+    10 + size + footer
+}
+
+/// An MPEG frame header: 11 sync bits, a real version, and layer III.
+priv fn is_mpeg_layer3(d: [u8]) -> bool {
+    if d.len() < 2 { return false }
+    d[0] == 255 && (d[1] & 224) == 224 && (d[1] & 24) != 8 && (d[1] & 6) == 2
+}

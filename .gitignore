@@ -1,0 +1,8 @@
+.gradle/
+build/
+.blood/
+local.properties
+app/src/main/jniLibs/
+sim/work/
+__pycache__/
+*.keystore

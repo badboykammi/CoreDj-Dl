@@ -1,0 +1,81 @@
+namespace djcore
+
+test "accepts only dj formats, in any case" {
+    for n in ["track.mp3", "track.MP3", "track.flac", "track.FLAC", "track.aiff", "track.aif", "Music\\Wizkid\\01. Essence.Mp3"] {
+        assert format_of(n) is .Some(_)
+    }
+}
+
+test "rejects everything else" {
+    for n in ["track.kvp", "track.wav", "track.m4a", "track.zip", "track.flac.exe", "track.mp3.txt", "track.mp4", "track.ogg", "track", "", "mp3", ".mp3", "track.", "dir.mp3\\cover.jpg", "dir.flac/readme"] {
+        assert format_of(n) is .None
+    }
+}
+
+test "signature must match the claimed format" {
+    assert signature_matches(.Flac, b"fLaC\x00\x00")
+    assert signature_matches(.Mp3, b"ID3\x04")
+    assert signature_matches(.Mp3, b"\xff\xfb\x90\x00")
+    assert signature_matches(.Aiff, b"FORM\x00\x00\x00\x00AIFF")
+    assert !signature_matches(.Aiff, b"FORM\x00\x00")
+    assert signature_matches(.Flac, b"ID3\x04\x00\x00\x00\x00\x00\x02..fLaC")
+    assert !signature_matches(.Flac, b"ID3\x04\x00\x00\x00\x00\x00\x02..\xff\xfb\x90\x00")
+    assert !signature_matches(.Flac, b"MZ\x90\x00")
+    assert !signature_matches(.Mp3, b"PK\x03\x04")
+    assert !signature_matches(.Mp3, b"\xff\xf1\x50\x80")
+    assert !signature_matches(.Mp3, b"")
+}
+
+priv fn mp3(k: Option<u32>) -> Track {
+    Track { user: "u", path: "a\\Wizkid - Essence.mp3", size: 9_400_000, format: .Mp3, bitrate: k }
+}
+
+priv fn flac(size: u64) -> Track {
+    Track { user: "u", path: "a\\Wizkid - Essence.flac", size, format: .Flac }
+}
+
+test "labels never invent a bitrate" {
+    assert quality_label(mp3(.None)) == "MP3 · Bitrate unknown"
+    assert quality_label(mp3(.Some(320))) == "MP3 · 320 kbps · High Quality"
+    assert quality_label(mp3(.Some(256))) == "MP3 · 256 kbps · Good Quality"
+    assert quality_label(mp3(.Some(128))) == "MP3 · 128 kbps · Low Quality"
+    assert quality_label(flac(1)) == "FLAC · Lossless"
+}
+
+test "quality filter" {
+    assert !passes(mp3(.None), .High)
+    assert passes(mp3(.Some(320)), .High)
+    assert !passes(mp3(.Some(320)), .Lossless)
+    assert passes(flac(1), .Lossless)
+}
+
+test "ranks lossless, then bitrate, and demotes implausibly small files" {
+    let ts: Vec<Track> = [flac(90_000), mp3(.Some(128)), mp3(.None), mp3(.Some(320)), flac(30_000_000)]
+    rank(mut ts, "wizkid essence")
+    assert ts[0].size == 30_000_000
+    assert ts[1].bitrate == .Some(320)
+    assert ts[2].bitrate == .Some(128)
+    assert ts[3].bitrate == .None
+    assert ts[4].size == 90_000
+}
+
+test "a matching mp3 beats an unrelated flac" {
+    let other = Track { path: "a\\Something.flac", ..flac(30_000_000) }
+    let ts: Vec<Track> = [move other, mp3(.Some(192))]
+    rank(mut ts, "Wizkid Essence")
+    assert ts[0].format == .Mp3
+}
+
+test "a lossless file too small for its length ranks below a real 320" {
+    let fake = Track { secs: .Some(400), ..flac(9_000_000) }
+    let ts: Vec<Track> = [move fake, mp3(.Some(320))]
+    rank(mut ts, "essence")
+    assert ts[0].format == .Mp3
+}
+
+test "a free slot and a short queue break ties" {
+    let busy = Track { queue: 40, ..flac(30_000_000) }
+    let free = Track { slot_free: true, ..flac(30_000_000) }
+    assert score(free, "x") > score(busy, "x")
+    assert score(flac(30_000_000), "x") > score(busy, "x")
+}

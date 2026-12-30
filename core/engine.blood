@@ -1,0 +1,1043 @@
+/// The Soulseek client as a state machine with no I/O of its own. The host (Kotlin on Android)
+/// owns sockets, files and the clock: it feeds events in and carries out the actions that come out.
+namespace djcore
+
+@derive(Copy, Eq)
+pub enum Role {
+    Server
+    /// Accepted from outside; its first message says what it is.
+    Greeting
+    /// We dialled a peer directly and will introduce ourselves.
+    Direct
+    /// We dialled back because the server passed on a peer's request.
+    Pierce
+    Peer
+    /// Waiting for the four-byte token that starts a download.
+    FileIn
+    /// Waiting for the eight-byte offset that starts an upload.
+    FileOut
+    /// A parent in the search distribution tree.
+    Parent
+    /// File bytes flow between this socket and storage without passing through here.
+    Raw
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    P
+    F
+    D
+}
+
+pub struct Conn {
+    id: u32
+    role: Role
+    kind: Kind
+    user: str
+    token: u32
+    rx: std.bytes.Bytes
+}
+
+/// A connection we want to a user, being tried directly and through the server at once.
+pub struct Link {
+    user: str
+    kind: Kind
+    token: u32
+    /// The upload a file link serves, or 0.
+    up: u32
+    dial: u32
+    /// Routes still open: the direct dial and the indirect request.
+    direct: bool
+    indirect: bool
+    born: u64
+    waiting: Vec<Vec<u8>>
+}
+
+/// What the host shows for a download. `Failed` can be retried from the bytes already saved.
+@derive(Copy, Eq)
+pub enum Down {
+    Asking
+    Queued
+    Active
+    Done
+    Failed
+}
+
+pub struct Download {
+    id: u32
+    user: str
+    raw: Vec<u8>
+    size: u64
+    offset: u64
+    state: Down
+    token: Option<u32>
+    conn: u32
+    since: u64
+    asked: u64
+    /// When to ask again after the source reported a failed send, or 0.
+    again: u64
+    tries: u32
+}
+
+pub struct Upload {
+    id: u32
+    user: str
+    share: u64
+    /// False while waiting for a slot.
+    offered: bool
+    since: u64
+}
+
+/// A search still accepting answers.
+pub struct Hunt {
+    token: u32
+    query: str
+}
+
+pub struct Room {
+    name: str
+    users: u32
+}
+
+pub struct Engine {
+    me: str = ""
+    online: bool = false
+    now: u64 = 0
+    next_conn: u32 = 1
+    next_token: u32 = 1
+    conns: Vec<Conn> = []
+    links: Vec<Link> = []
+    downs: Vec<Download> = []
+    ups: Vec<Upload> = []
+    searches: Vec<Hunt> = []
+    search_times: Vec<u64> = []
+    wishes: Vec<str> = []
+    wish_at: u64 = 0
+    wish_every: u64 = 0
+    wish_next: u64 = 0
+    shares: Vec<Share> = []
+    barred: Vec<str> = []
+    privileged: Vec<str> = []
+    out: std.bytes.Bytes
+}
+
+pub fn Engine.new() -> Engine { Engine { out: std.bytes.Bytes.new() } }
+
+const SERVER: str = "server.slsknet.org"
+const SERVER_PORT: u32 = 2242
+const MAX_FRAME: u64 = 16_777_216
+const UPLOAD_SLOTS: u64 = 2
+const UPLOADS_PER_USER: u64 = 50
+const LINK_MS: u64 = 40_000
+/// Soulseek disconnects clients that search too fast. Stay well inside that.
+const SEARCHES_PER_WINDOW: u64 = 25
+const SEARCH_WINDOW_MS: u64 = 220_000
+
+// Actions for the host. `out` holds them as u32 length, u8 code, body.
+
+priv fn act(mut e: Engine, code: u8, body: [u8]) {
+    e.out.push_u32_le((body.len() + 1).to_u32())
+    e.out.push_byte(code)
+    e.out.push_bytes(body)
+}
+
+priv fn act_u32(mut e: Engine, code: u8, x: u32) { act(mut e, code, u32_body(x)) }
+priv fn act_str(mut e: Engine, code: u8, s: str) { act(mut e, code, str_body(s)) }
+
+priv fn dial(mut e: Engine, conn: u32, host: str, port: u32) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(conn)
+    put_str(mut b, host)
+    b.push_u32_le(port)
+    act(mut e, 1, b)
+}
+
+priv fn send(mut e: Engine, conn: u32, bytes: [u8]) {
+    let b = std.bytes.Bytes.with_capacity(bytes.len() + 4)
+    b.push_u32_le(conn)
+    b.push_bytes(bytes)
+    act(mut e, 2, b)
+}
+
+priv fn drop_conn(mut e: Engine, conn: u32) {
+    e.conns.retain { c => c.id != conn }
+    act_u32(mut e, 3, conn)
+}
+
+priv fn down_state(mut e: Engine, id: u32, s: Down, why: str) {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(id)
+    b.push_byte(match s {
+        .Asking => 0
+        .Queued => 1
+        .Active => 2
+        .Done => 3
+        .Failed => 4
+    })
+    put_str(mut b, why)
+    act(mut e, 10, b)
+}
+
+priv fn notice(mut e: Engine, s: str) { act_str(mut e, 16, s) }
+
+priv fn tell_server(mut e: Engine, code: u32, body: [u8]) {
+    if e.online || code == 1 { send(mut e, 0, frame(code, body)) }
+}
+
+priv fn conn_at(e: Engine, id: u32) -> Option<u64> { e.conns.find_index({ c => c.id == id }) }
+
+priv fn token(mut e: Engine) -> u32 {
+    let t = e.next_token
+    e.next_token = if t >= 2_000_000_000 { 1 } else { t + 1 }
+    t
+}
+
+priv fn open(mut e: Engine, role: Role, kind: Kind, user: str, tok: u32, host: str, port: u32) -> u32 {
+    let id = e.next_conn
+    e.next_conn = if id >= 2_000_000_000 { 1 } else { id + 1 }
+    e.conns.push(Conn { id, role, kind, user: user.clone(), token: tok, rx: std.bytes.Bytes.new() })
+    dial(mut e, id, host, port)
+    id
+}
+
+priv fn kind_name(k: Kind) -> str {
+    match k {
+        .P => "P"
+        .F => "F"
+        .D => "D"
+    }
+}
+
+priv fn kind_of(s: str) -> Option<Kind> {
+    match s {
+        "P" => .Some(.P)
+        "F" => .Some(.F)
+        "D" => .Some(.D)
+        _ => .None
+    }
+}
+
+// Reaching peers.
+
+priv fn want_link(mut e: Engine, user: str, kind: Kind, up: u32, move first: Vec<Vec<u8>>) {
+    let t = token(mut e)
+    e.links.push(Link {
+        user: user.clone(), kind, token: t, up, dial: 0, direct: true, indirect: true, born: e.now, waiting: move first
+    })
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(t)
+    put_str(mut b, user)
+    put_str(mut b, kind_name(kind))
+    tell_server(mut e, 18, b)
+    tell_server(mut e, 3, str_body(user))
+}
+
+/// Sends now if a message connection is up, or else when one is.
+priv fn tell_peer(mut e: Engine, user: str, move msg: Vec<u8>) {
+    if e.conns.find_index({ c => c.role == .Peer && c.user == user }) is .Some(i) {
+        let id = e.conns[i].id
+        send(mut e, id, msg)
+        return
+    }
+    if e.links.find_index({ l => l.kind == .P && l.user == user }) is .Some(i) {
+        e.links[i].waiting.push(move msg)
+        return
+    }
+    want_link(mut e, user, .P, 0, [move msg])
+}
+
+/// `conn` now reaches the user of `links[i]`: whichever route got here first wins.
+priv fn link_up(mut e: Engine, i: u64, conn: u32) {
+    let link = e.links.remove(i) ?? { return }
+    if conn_at(e, conn) is .Some(c) {
+        e.conns[c].user = link.user.clone()
+        e.conns[c].kind = link.kind
+        e.conns[c].role = if link.kind == .F { Role.FileOut } else { Role.Peer }
+        e.conns[c].token = link.up
+    }
+    if link.kind == .F { send(mut e, conn, u32_body(link.up)) }
+    for m in link.waiting { send(mut e, conn, m) }
+}
+
+priv fn link_dead(mut e: Engine, i: u64, why: str) {
+    let link = e.links.remove(i) ?? { return }
+    if link.dial != 0 { drop_conn(mut e, link.dial) }
+    if link.kind == .F {
+        end_upload(mut e, link.up)
+        return
+    }
+    e.ups.retain { u => u.user != link.user }
+    for d in 0..e.downs.len() {
+        if e.downs[d].user == link.user && (e.downs[d].state == .Asking) { fail_down(mut e, d, why) }
+    }
+}
+
+priv fn route_lost(mut e: Engine, i: u64) {
+    if !e.links[i].direct && !e.links[i].indirect { link_dead(mut e, i, "Couldn't reach the source.") }
+}
+
+// Downloads.
+
+priv fn fail_down(mut e: Engine, i: u64, why: str) {
+    let id = e.downs[i].id
+    if e.downs[i].state == .Failed || e.downs[i].state == .Done { return }
+    e.downs[i].state = .Failed
+    e.downs[i].token = .None
+    let conn = e.downs[i].conn
+    e.downs[i].conn = 0
+    if conn != 0 { drop_conn(mut e, conn) }
+    down_state(mut e, id, .Failed, why)
+}
+
+priv fn find_down(e: Engine, user: str, raw: Vec<u8>) -> Option<u64> {
+    e.downs.find_index({ d => d.user == user && d.raw == raw && d.state != .Done && d.state != .Failed })
+}
+
+// Uploads.
+
+priv fn end_upload(mut e: Engine, id: u32) {
+    e.ups.retain { u => u.id != id }
+    pump(mut e)
+}
+
+/// Offers waiting files while slots are free, privileged users first, as the network expects.
+priv fn pump(mut e: Engine) {
+    while e.online {
+        let busy: u64 = 0
+        for u in e.ups { if u.offered { busy += 1 } }
+        if busy >= UPLOAD_SLOTS { return }
+        let next = e.ups.find_index({ u => !u.offered && e.privileged.contains(u.user) })
+        if next is .None { next = e.ups.find_index({ u => !u.offered }) }
+        let .Some(i) = next else { return }
+        e.ups[i].offered = true
+        e.ups[i].since = e.now
+        let share = e.ups[i].share
+        let user = e.ups[i].user.clone()
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(1)
+        b.push_u32_le(e.ups[i].id)
+        put_str(mut b, e.shares[share].path)
+        b.push_u64_le(e.shares[share].size)
+        tell_peer(mut e, user, frame(40, b))
+    }
+}
+
+priv fn deny(mut e: Engine, user: str, path: str, why: str) {
+    let b = std.bytes.Bytes.new()
+    put_str(mut b, path)
+    put_str(mut b, why)
+    tell_peer(mut e, user, frame(50, b))
+}
+
+priv fn queue_upload(mut e: Engine, user: str, path: str) {
+    let .Some(share) = e.shares.find_index({ s => s.path == path }) else {
+        deny(mut e, user, path, "File not shared.")
+        return
+    }
+    let mine: u64 = 0
+    for u in e.ups {
+        if u.user == user {
+            if u.share == share { return }
+            mine += 1
+        }
+    }
+    if mine >= UPLOADS_PER_USER {
+        deny(mut e, user, path, "Too many files")
+        return
+    }
+    let id = token(mut e)
+    e.ups.push(Upload { id, user: user.clone(), share, offered: false, since: e.now })
+    pump(mut e)
+}
+
+priv fn announce_shares(mut e: Engine) {
+    let dirs: Set<str> = Set.new()
+    for s in e.shares {
+        let _ = dirs.insert(s.path[0..s.path.len() - base_name(s.path).len()].clone())
+    }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(dirs.len().to_u32())
+    b.push_u32_le(e.shares.len().to_u32())
+    tell_server(mut e, 35, b)
+}
+
+/// Answers another user's search from our shares. No match means no reply.
+priv fn answer_search(mut e: Engine, user: str, tok: u32, query: str) {
+    if user == e.me || e.shares.is_empty() { return }
+    let hits = find_shares(e.shares, query, e.barred, 100)
+    if hits.is_empty() { return }
+    let busy: u64 = 0
+    for u in e.ups { if u.offered { busy += 1 } }
+    let body = reply_body(e.me, tok, e.shares, hits, busy < UPLOAD_SLOTS, (e.ups.len() - busy).to_u32())
+    tell_peer(mut e, user, frame(9, body))
+}
+
+// Searching.
+
+priv fn start_search(mut e: Engine, query: str, wish: bool) {
+    let t = token(mut e)
+    e.searches.push(Hunt { token: t, query: query.clone() })
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(t)
+    put_str(mut b, query)
+    tell_server(mut e, if wish { 103 } else { 26 }, b)
+    let o = std.bytes.Bytes.new()
+    o.push_u32_le(t)
+    put_str(mut o, query)
+    put_bool(mut o, wish)
+    act(mut e, 8, o)
+}
+
+priv fn search(mut e: Engine, query: str) {
+    if query.trim().is_empty() { return }
+    if !e.online {
+        notice(mut e, "Not connected to Soulseek.")
+        return
+    }
+    let since = if e.now > SEARCH_WINDOW_MS { e.now - SEARCH_WINDOW_MS } else { 0 }
+    if e.now > SEARCH_WINDOW_MS { e.search_times.retain { t => t > since } }
+    if e.search_times.len() >= SEARCHES_PER_WINDOW {
+        notice(mut e, "Too many searches in a row. Wait a minute, then try again.")
+        return
+    }
+    e.search_times.push(e.now)
+    start_search(mut e, query, false)
+}
+
+const UNKNOWN: u32 = 4_294_967_295
+
+priv fn show_reply(mut e: Engine, move p: Reply) {
+    if p.offered == 0 { return }
+    let .Some(hunt) = e.searches.find_index({ h => h.token == p.token }) else { return }
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(p.token)
+    put_str(mut b, p.user)
+    b.push_u32_le(p.offered)
+    b.push_u32_le(p.tracks.len().to_u32())
+    for t in p.tracks {
+        put_bytes(mut b, t.raw)
+        put_str(mut b, base_name(t.path))
+        put_str(mut b, quality_label(t))
+        b.push_byte(match t.format {
+            .Mp3 => 0
+            .Flac => 1
+            .Aiff => 2
+        })
+        b.push_u64_le(t.size)
+        b.push_u32_le(t.bitrate ?? UNKNOWN)
+        b.push_u32_le(t.secs ?? UNKNOWN)
+        put_bool(mut b, t.slot_free)
+        b.push_u32_le(t.queue)
+        b.push_u32_le(t.speed)
+        b.push_u64_le(score(t, e.searches[hunt].query))
+    }
+    act(mut e, 9, b)
+}
+
+// Messages from the server.
+
+priv fn offline(mut e: Engine, why: str) {
+    e.online = false
+    e.links = []
+    e.ups = []
+    e.search_times = []
+    let ids: Vec<u32> = []
+    for c in e.conns { if c.role != .Raw { ids.push(c.id) } }
+    for id in ids { drop_conn(mut e, id) }
+    for i in 0..e.downs.len() {
+        if e.downs[i].state != .Active { fail_down(mut e, i, "Disconnected from Soulseek.") }
+    }
+    act_str(mut e, 15, why)
+}
+
+priv fn login_reply(mut e: Engine, mut r: std.bytes.Reader) -> Option<()> {
+    if get_bool(mut r)? {
+        e.online = true
+        tell_server(mut e, 28, u32_body(2))
+        announce_shares(mut e)
+        // Ask for a place in the search tree, but relay to nobody: a phone is a poor relay.
+        tell_server(mut e, 71, b"\x01")
+        tell_server(mut e, 100, b"\x00")
+        act(mut e, 6, b"")
+    } else {
+        let code = get_str(mut r)?
+        let why = match code {
+            "INVALIDPASS" => "Wrong password for this username."
+            "INVALIDUSERNAME" => "That username isn't allowed."
+            "EMPTYPASSWORD" => "Enter a password."
+            "INVALIDVERSION" => "Soulseek no longer accepts this version of the app."
+            "SVRFULL" => "The Soulseek server is full. Try again later."
+            "SVRPRIVATE" => "The Soulseek server isn't accepting new accounts."
+            _ => "Soulseek refused the login: $code"
+        }
+        act_str(mut e, 7, why)
+    }
+    .Some(())
+}
+
+priv fn from_server(mut e: Engine, code: u32, body: [u8]) -> Option<()> {
+    let r = std.bytes.Reader.new(body)
+    if code == 1 { return login_reply(mut e, mut r) }
+    if code == 3 {
+        let user = get_str(mut r)?
+        let ip = r.u32_le()?
+        let port = r.u32_le()?
+        // Every link to this user that hasn't dialled yet takes this address.
+        for i in 0..e.links.len() {
+            if e.links[i].user == user && e.links[i].dial == 0 && e.links[i].direct {
+                if ip == 0 || port == 0 || port > 65_535 {
+                    e.links[i].direct = false
+                } else {
+                    let kind = e.links[i].kind
+                    let host = std.sys.Ipv4Addr.from_bits(ip).text()
+                    e.links[i].dial = open(mut e, .Direct, kind, user, 0, host, port)
+                }
+            }
+        }
+        if ip == 0 {
+            while e.links.find_index({ l => l.user == user }) is .Some(i) { link_dead(mut e, i, "The source is offline.") }
+        }
+    }
+    if code == 18 {
+        let user = get_str(mut r)?
+        let kind = kind_of(get_str(mut r)?)?
+        let ip = r.u32_le()?
+        let port = r.u32_le()?
+        let tok = r.u32_le()?
+        if kind == .D || ip == 0 || port == 0 || port > 65_535 { return .Some(()) }
+        let _ = open(mut e, .Pierce, kind, user, tok, std.sys.Ipv4Addr.from_bits(ip).text(), port)
+    }
+    if code == 26 {
+        let user = get_str(mut r)?
+        let tok = r.u32_le()?
+        answer_search(mut e, user, tok, get_str(mut r)?)
+    }
+    if code == 93 && r.u8()? == 3 {
+        let _ = r.u32_le()?
+        let user = get_str(mut r)?
+        let tok = r.u32_le()?
+        answer_search(mut e, user, tok, get_str(mut r)?)
+    }
+    if code == 13 {
+        let b = std.bytes.Bytes.new()
+        for _ in 0..3u32 { put_str(mut b, get_str(mut r)?) }
+        act(mut e, 13, b)
+    }
+    if code == 22 {
+        let id = r.u32_le()?
+        let at = r.u32_le()?
+        let b = std.bytes.Bytes.new()
+        put_str(mut b, get_str(mut r)?)
+        put_str(mut b, get_str(mut r)?)
+        b.push_u32_le(at)
+        tell_server(mut e, 23, u32_body(id))
+        act(mut e, 12, b)
+    }
+    if code == 41 { offline(mut e, "This account signed in somewhere else.") }
+    if code == 64 {
+        let names: Vec<str> = []
+        for _ in 0..r.u32_le()? { names.push(get_str(mut r)?) }
+        let rooms: Vec<Room> = []
+        for i in 0..r.u32_le()? {
+            let users = r.u32_le()?
+            if i.to_u64() < names.len() { rooms.push(Room { name: names[i.to_u64()].clone(), users }) }
+        }
+        rooms.sort_by { a, b => b.users.cmp(a.users) }
+        rooms.truncate(200)
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(rooms.len().to_u32())
+        for m in rooms {
+            put_str(mut b, m.name)
+            b.push_u32_le(m.users)
+        }
+        act(mut e, 14, b)
+    }
+    if code == 69 {
+        let users: Vec<str> = []
+        for _ in 0..r.u32_le()? { users.push(get_str(mut r)?) }
+        e.privileged = move users
+    }
+    if code == 102 && e.conns.find_index({ c => c.role == .Parent }) is .None {
+        for _ in 0..std.num.min(r.u32_le()?, 3) {
+            let user = get_str(mut r)?
+            let ip = r.u32_le()?
+            let port = r.u32_le()?
+            if ip != 0 && port != 0 && port <= 65_535 {
+                let _ = open(mut e, .Direct, .D, user, 0, std.sys.Ipv4Addr.from_bits(ip).text(), port)
+            }
+        }
+    }
+    if code == 104 {
+        e.wish_every = r.u32_le()?.to_u64() * 1000
+        e.wish_at = e.now + 5000
+    }
+    if code == 160 {
+        let words: Vec<str> = []
+        for _ in 0..r.u32_le()? { words.push(std.text.ascii_lower_str(get_str(mut r)?)) }
+        e.barred = move words
+    }
+    if code == 1001 {
+        let tok = r.u32_le()?
+        if e.links.find_index({ l => l.token == tok }) is .Some(i) {
+            e.links[i].indirect = false
+            route_lost(mut e, i)
+        }
+    }
+    .Some(())
+}
+
+// Messages from peers.
+
+priv fn from_peer(mut e: Engine, user: str, code: u32, body: [u8]) -> Option<()> {
+    let r = std.bytes.Reader.new(body)
+    if code == 4 { tell_peer(mut e, user, frame(5, browse_body(e.shares))) }
+    if code == 9 { show_reply(mut e, parse_reply(body)?) }
+    if code == 15 {
+        let b = std.bytes.Bytes.new()
+        put_str(mut b, "")
+        put_bool(mut b, false)
+        b.push_u32_le(UPLOAD_SLOTS.to_u32())
+        b.push_u32_le(e.ups.len().to_u32())
+        put_bool(mut b, e.ups.len() < UPLOAD_SLOTS)
+        tell_peer(mut e, user, frame(16, b))
+    }
+    if code == 40 {
+        let dir = r.u32_le()?
+        let tok = r.u32_le()?
+        let raw = get_bytes(mut r)?
+        if dir == 0 {
+            // The pre-2004 way to ask for a file. Answer as current clients do, by queueing it.
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(tok)
+            put_bool(mut b, false)
+            put_str(mut b, "Queued")
+            tell_peer(mut e, user, frame(41, b))
+            queue_upload(mut e, user, decode_text(raw))
+            return .Some(())
+        }
+        let size = r.u64_le()?
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(tok)
+        if find_down(e, user, raw) is .Some(i) {
+            e.downs[i].token = .Some(tok)
+            e.downs[i].since = e.now
+            e.downs[i].state = .Queued
+            if e.downs[i].size != size && e.downs[i].offset > 0 {
+                // The file changed since it was partly saved: joining the halves would corrupt it.
+                fail_down(mut e, i, "The source's file changed. Delete the partial download and start again.")
+                put_bool(mut b, false)
+                put_str(mut b, "Cancelled")
+            } else {
+                e.downs[i].size = size
+                put_bool(mut b, true)
+            }
+        } else {
+            put_bool(mut b, false)
+            put_str(mut b, "Cancelled")
+        }
+        tell_peer(mut e, user, frame(41, b))
+    }
+    if code == 41 {
+        let tok = r.u32_le()?
+        let ok = get_bool(mut r)?
+        if e.ups.find_index({ u => u.id == tok && u.user == user && u.offered }) is .Some(i) {
+            e.ups[i].since = e.now
+            if ok { want_link(mut e, user, .F, tok, []) } else { end_upload(mut e, tok) }
+        }
+    }
+    if code == 43 { queue_upload(mut e, user, get_str(mut r)?) }
+    if code == 44 {
+        let raw = get_bytes(mut r)?
+        let place = r.u32_le()?
+        if find_down(e, user, raw) is .Some(i) {
+            let b = std.bytes.Bytes.new()
+            b.push_u32_le(e.downs[i].id)
+            b.push_u32_le(place)
+            act(mut e, 11, b)
+        }
+    }
+    if code == 46 || code == 50 {
+        let raw = get_bytes(mut r)?
+        let why = if code == 46 { "The source couldn't send this file." } else { refusal(get_str(mut r)?) }
+        if find_down(e, user, raw) is .Some(i) {
+            // Right after a pause and resume, this reports the old transfer, not the new request.
+            if code == 46 && e.downs[i].state != .Active && e.downs[i].tries < 3 {
+                e.downs[i].tries += 1
+                e.downs[i].again = e.now + 2000
+                e.downs[i].token = .None
+                e.downs[i].state = .Asking
+            } else if code == 50 || e.downs[i].state != .Active {
+                fail_down(mut e, i, why)
+            }
+        }
+    }
+    if code == 51 {
+        let path = get_str(mut r)?
+        let place: u32 = 0
+        for u in e.ups {
+            if !u.offered { place += 1 }
+            if u.user == user && e.shares[u.share].path == path {
+                let b = std.bytes.Bytes.new()
+                put_str(mut b, path)
+                b.push_u32_le(place)
+                tell_peer(mut e, user, frame(44, b))
+                break
+            }
+        }
+    }
+    .Some(())
+}
+
+priv fn refusal(why: str) -> str {
+    match why {
+        "Banned" => "This source has blocked you."
+        "File not shared." | "File not shared" => "The source no longer shares this file."
+        "Too many files" | "Too many megabytes" => "You've reached this source's queue limit."
+        "Pending shutdown." => "The source is shutting down."
+        _ => "The source refused: $why"
+    }
+}
+
+priv fn greeting(mut e: Engine, conn: u32, code: u8, body: [u8]) -> Option<()> {
+    let r = std.bytes.Reader.new(body)
+    if code == 0 {
+        let tok = r.u32_le()?
+        if e.links.find_index({ l => l.token == tok }) is .Some(i) {
+            // Close the direct attempt this one beat.
+            let rival = e.links[i].dial
+            link_up(mut e, i, conn)
+            if rival != 0 { drop_conn(mut e, rival) }
+            return .Some(())
+        }
+        return .None
+    }
+    if code != 1 { return .None }
+    let user = get_str(mut r)?
+    let kind = kind_of(get_str(mut r)?)?
+    if kind == .D { return .None }
+    let i = conn_at(e, conn)?
+    e.conns[i].user = user.clone()
+    e.conns[i].kind = kind
+    e.conns[i].role = if kind == .F { Role.FileIn } else { Role.Peer }
+    if kind == .P && e.links.find_index({ l => l.kind == .P && l.user == user }) is .Some(l) {
+        let rival = e.links[l].dial
+        link_up(mut e, l, conn)
+        if rival != 0 { drop_conn(mut e, rival) }
+    }
+    .Some(())
+}
+
+priv fn from_parent(mut e: Engine, conn: u32, code: u8, body: [u8]) -> Option<()> {
+    let r = std.bytes.Reader.new(body)
+    if code == 4 {
+        let level = r.u32_le()?
+        tell_server(mut e, 71, b"\x00")
+        tell_server(mut e, 126, u32_body(level.wrapping_add(1)))
+        // One parent is enough.
+        let extra: Vec<u32> = []
+        for c in e.conns { if c.kind == .D && c.id != conn { extra.push(c.id) } }
+        for id in extra { drop_conn(mut e, id) }
+    }
+    if code == 5 { tell_server(mut e, 127, str_body(get_str(mut r)?)) }
+    if code == 3 {
+        let _ = r.u32_le()?
+        let user = get_str(mut r)?
+        let tok = r.u32_le()?
+        answer_search(mut e, user, tok, get_str(mut r)?)
+    }
+    .Some(())
+}
+
+/// Takes one whole message off `conn` and acts on it. False when nothing more can be read.
+priv fn step(mut e: Engine, conn: u32) -> bool {
+    let .Some(i) = conn_at(e, conn) else { return false }
+    let role = e.conns[i].role
+    let have = e.conns[i].rx.len()
+    if role == .FileIn {
+        if have < 4 { return false }
+        let first = std.bytes.Reader.new(e.conns[i].rx)
+        let tok = first.u32_le() ?? 0
+        let user = e.conns[i].user.clone()
+        let found = e.downs.find_index({ d => d.token == .Some(tok) && d.user == user && d.state == .Queued })
+        let .Some(d) = found else {
+            drop_conn(mut e, conn)
+            return false
+        }
+        e.conns[i].role = .Raw
+        e.downs[d].conn = conn
+        e.downs[d].state = .Active
+        let at = std.bytes.Bytes.new()
+        at.push_u64_le(e.downs[d].offset)
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(conn)
+        b.push_u32_le(e.downs[d].id)
+        b.push_u64_le(e.downs[d].offset)
+        b.push_u64_le(e.downs[d].size)
+        // The host must switch this socket to storage before the source can start sending.
+        act(mut e, 4, b)
+        send(mut e, conn, at)
+        let id = e.downs[d].id
+        down_state(mut e, id, .Active, "")
+        return false
+    }
+    if role == .FileOut {
+        if have < 8 { return false }
+        let first = std.bytes.Reader.new(e.conns[i].rx)
+        let at = first.u64_le() ?? 0
+        let up = e.conns[i].token
+        let .Some(u) = e.ups.find_index({ u => u.id == up }) else {
+            drop_conn(mut e, conn)
+            return false
+        }
+        let share = e.ups[u].share
+        e.conns[i].role = .Raw
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(conn)
+        b.push_u32_le(up)
+        put_str(mut b, e.ups[u].user)
+        put_str(mut b, e.shares[share].path)
+        b.push_u64_le(at)
+        b.push_u64_le(e.shares[share].size)
+        act(mut e, 5, b)
+        return false
+    }
+    if role == .Raw || role == .Direct || role == .Pierce || have < 4 { return false }
+    let small = role == .Greeting || role == .Parent
+    let head = std.bytes.Reader.new(e.conns[i].rx)
+    let len = (head.u32_le() ?? 0).to_u64()
+    let least: u64 = if small { 1 } else { 4 }
+    if len < least || len > MAX_FRAME {
+        if conn == 0 { offline(mut e, "Lost the Soulseek connection.") } else { drop_conn(mut e, conn) }
+        return false
+    }
+    if have < 4 + len { return false }
+    let code: u32 = if small { (head.u8() ?? 0).to_u32() } else { head.u32_le() ?? 0 }
+    let body = e.conns[i].rx.view_range(4 + least, 4 + len).to_vec()
+    e.conns[i].rx.consume(4 + len)
+    let user = e.conns[i].user.clone()
+    match role {
+        .Server => { let _ = from_server(mut e, code, body) }
+        .Peer => { let _ = from_peer(mut e, user, code, body) }
+        .Parent => { let _ = from_parent(mut e, conn, code.to_u8(), body) }
+        _ => if greeting(mut e, conn, code.to_u8(), body) is .None { drop_conn(mut e, conn) }
+    }
+    true
+}
+
+// Events from the host.
+
+priv fn connected(mut e: Engine, conn: u32) {
+    let .Some(i) = conn_at(e, conn) else { return }
+    if e.conns[i].role == .Server {
+        // `rx` carried the login until the socket opened.
+        let hello = e.conns[i].rx.view_of().to_vec()
+        e.conns[i].rx.clear()
+        send(mut e, 0, hello)
+        return
+    }
+    if e.conns[i].role == .Pierce {
+        let tok = e.conns[i].token
+        e.conns[i].role = if e.conns[i].kind == .F { Role.FileIn } else { Role.Peer }
+        send(mut e, conn, small_frame(0, u32_body(tok)))
+        return
+    }
+    if e.conns[i].role != .Direct { return }
+    let kind = e.conns[i].kind
+    let b = std.bytes.Bytes.new()
+    put_str(mut b, e.me)
+    put_str(mut b, kind_name(kind))
+    b.push_u32_le(0)
+    if kind == .D {
+        e.conns[i].role = .Parent
+        send(mut e, conn, small_frame(1, b))
+        return
+    }
+    let .Some(l) = e.links.find_index({ l => l.dial == conn }) else {
+        drop_conn(mut e, conn)
+        return
+    }
+    send(mut e, conn, small_frame(1, b))
+    link_up(mut e, l, conn)
+}
+
+/// The socket closed, or never opened.
+priv fn closed(mut e: Engine, conn: u32) {
+    let .Some(i) = conn_at(e, conn) else { return }
+    let c = e.conns.remove(i) ?? { return }
+    if c.role == .Server {
+        offline(mut e, "Lost the Soulseek connection.")
+        return
+    }
+    if c.role == .Pierce {
+        let b = std.bytes.Bytes.new()
+        b.push_u32_le(c.token)
+        put_str(mut b, c.user)
+        tell_server(mut e, 1001, b)
+    }
+    if c.role == .Direct {
+        if e.links.find_index({ l => l.dial == conn }) is .Some(l) {
+            e.links[l].dial = 0
+            e.links[l].direct = false
+            route_lost(mut e, l)
+        }
+    }
+    if c.role == .FileOut { end_upload(mut e, c.token) }
+    if c.kind == .D && c.role == .Parent { tell_server(mut e, 71, b"\x01") }
+}
+
+priv fn tick(mut e: Engine, now: u64) {
+    e.now = now
+    let i: u64 = 0
+    while i < e.links.len() {
+        if now > e.links[i].born + LINK_MS { link_dead(mut e, i, "Couldn't reach the source.") } else { i += 1 }
+    }
+    for d in 0..e.downs.len() {
+        let state = e.downs[d].state
+        if e.downs[d].again != 0 && now >= e.downs[d].again && state == .Asking {
+            e.downs[d].again = 0
+            e.downs[d].asked = now
+            let user = e.downs[d].user.clone()
+            let b = std.bytes.Bytes.new()
+            put_bytes(mut b, e.downs[d].raw)
+            tell_peer(mut e, user, frame(43, b))
+        }
+        if (state == .Asking || state == .Queued) && e.downs[d].token is .None && now > e.downs[d].asked + 60_000 {
+            // Ask where we are in the queue. This also shows the source is still there.
+            e.downs[d].asked = now
+            let user = e.downs[d].user.clone()
+            let b = std.bytes.Bytes.new()
+            put_bytes(mut b, e.downs[d].raw)
+            tell_peer(mut e, user, frame(51, b))
+        }
+        if state == .Queued && e.downs[d].token is .Some(_) && now > e.downs[d].since + 90_000 {
+            fail_down(mut e, d, "The source accepted but never sent the file.")
+        }
+    }
+    let stale = e.ups.find_index({ u => u.offered && now > u.since + 120_000 && !sending(e, u.id) })
+    if stale is .Some(u) {
+        let id = e.ups[u].id
+        end_upload(mut e, id)
+    }
+    if e.online && e.wish_every > 0 && !e.wishes.is_empty() && now >= e.wish_at {
+        e.wish_at = now + e.wish_every
+        let n = e.wish_next % e.wishes.len()
+        e.wish_next = n + 1
+        let q = e.wishes[n].clone()
+        start_search(mut e, q, true)
+    }
+}
+
+priv fn sending(e: Engine, up: u32) -> bool {
+    e.conns.find_index({ c => c.role == .Raw && c.token == up }) is .Some(_)
+}
+
+/// Applies one host event: a u8 code, then its body.
+pub fn Engine.on(mut e: Engine, event: [u8]) -> Option<()> {
+    let r = std.bytes.Reader.new(event)
+    let op = r.u8()?
+    if op == 1 {
+        let user = get_str(mut r)?
+        let pass = get_str(mut r)?
+        let port = r.u32_le()?
+        e.me = user.clone()
+        e.conns.retain { c => c.role == .Raw }
+        let hello = std.bytes.Bytes.new()
+        hello.push_bytes(frame(1, login_body(user, pass)))
+        hello.push_bytes(frame(2, u32_body(port)))
+        e.conns.push(Conn { id: 0, role: .Server, kind: .P, user: "", token: 0, rx: move hello })
+        dial(mut e, 0, SERVER, SERVER_PORT)
+    }
+    if op == 2 { connected(mut e, r.u32_le()?) }
+    if op == 3 || op == 5 { closed(mut e, r.u32_le()?) }
+    if op == 4 {
+        let conn = r.u32_le()?
+        let i = conn_at(e, conn)?
+        let n = r.remaining()
+        e.conns[i].rx.push_bytes(r.take(n)?)
+        while step(mut e, conn) {}
+    }
+    if op == 6 {
+        e.conns.push(Conn { id: r.u32_le()?, role: .Greeting, kind: .P, user: "", token: 0, rx: std.bytes.Bytes.new() })
+    }
+    if op == 7 { tick(mut e, r.u64_le()?) }
+    if op == 8 { search(mut e, get_str(mut r)?) }
+    if op == 9 {
+        let t = r.u32_le()?
+        e.searches.retain { s => s.token != t }
+    }
+    if op == 10 {
+        let id = r.u32_le()?
+        let user = get_str(mut r)?
+        let raw = get_bytes(mut r)?
+        let size = r.u64_le()?
+        let offset = r.u64_le()?
+        e.downs.retain { d => d.id != id }
+        let b = std.bytes.Bytes.new()
+        put_bytes(mut b, raw)
+        e.downs.push(Download {
+            id, user: user.clone(), raw: move raw, size, offset, state: .Asking, token: .None, conn: 0, since: e.now, asked: e.now, again: 0, tries: 0
+        })
+        if e.online {
+            down_state(mut e, id, .Asking, "")
+            tell_peer(mut e, user, frame(43, b))
+        } else {
+            let last = e.downs.len() - 1
+            fail_down(mut e, last, "Not connected to Soulseek.")
+        }
+    }
+    if op == 11 {
+        let id = r.u32_le()?
+        if e.downs.find_index({ d => d.id == id }) is .Some(i) {
+            let conn = e.downs[i].conn
+            let _ = e.downs.remove(i) ?? { return .None }
+            if conn != 0 { drop_conn(mut e, conn) }
+        }
+    }
+    if op == 12 {
+        let id = r.u32_le()?
+        let total = r.u64_le()?
+        let i = e.downs.find_index({ d => d.id == id })?
+        if total >= e.downs[i].size {
+            e.downs[i].state = .Done
+            let conn = e.downs[i].conn
+            e.downs[i].conn = 0
+            if conn != 0 { drop_conn(mut e, conn) }
+            down_state(mut e, id, .Done, "")
+        } else {
+            fail_down(mut e, i, "The source disconnected.")
+        }
+    }
+    if op == 13 || op == 16 {
+        let b = std.bytes.Bytes.new()
+        put_str(mut b, get_str(mut r)?)
+        put_str(mut b, get_str(mut r)?)
+        tell_server(mut e, if op == 13 { 22 } else { 13 }, b)
+    }
+    if op == 14 {
+        let b = std.bytes.Bytes.new()
+        put_str(mut b, get_str(mut r)?)
+        b.push_u32_le(0)
+        tell_server(mut e, 14, b)
+    }
+    if op == 15 { tell_server(mut e, 15, str_body(get_str(mut r)?)) }
+    if op == 17 {
+        let w = get_str(mut r)?
+        if !e.wishes.contains(w) { e.wishes.push(move w) }
+    }
+    if op == 18 {
+        let gone = get_str(mut r)?
+        e.wishes.retain { w => w != gone }
+    }
+    if op == 19 {
+        let list: Vec<Share> = []
+        for _ in 0..r.u32_le()? {
+            list.push(Share { path: get_str(mut r)?, size: r.u64_le()?, bitrate: r.u32_le()?, secs: r.u32_le()? })
+        }
+        // Queued uploads point into the old list.
+        e.ups = []
+        e.shares = move list
+        announce_shares(mut e)
+    }
+    if op == 20 { end_upload(mut e, r.u32_le()?) }
+    .Some(())
+}

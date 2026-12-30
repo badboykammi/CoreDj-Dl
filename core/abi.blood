@@ -1,0 +1,41 @@
+/// The C entry points the Android host and the test harness share.
+namespace djcore
+
+/// A new engine's handle, or 0 if none could be made.
+@export("dj_new")
+pub fn dj_new() -> u64 {
+    match move std.hot.try_box_new_shared(Engine.new()) {
+        .Ok(h) => h
+        .Err(_) => 0
+    }
+}
+
+/// Feeds one event and answers how many bytes of actions are waiting, or -1 for a bad event.
+@export("dj_event")
+pub fn dj_event(h: u64, event: [u8]) -> i64 {
+    std.hot.try_with_box_mut<Engine, i64>(h) { mut e =>
+        if e.on(event) is .None { -1 } else { e.out.len().to_i64() }
+    } ?? -2
+}
+
+/// Moves the waiting actions into `into` and answers their length, or 0 if they don't fit.
+@export("dj_take")
+pub fn dj_take(h: u64, mut into: [u8]) -> u64 {
+    std.hot.try_with_box_mut<Engine, u64>(h) { mut e =>
+        let n = e.out.len()
+        if n > into.len() { return 0 }
+        for i in 0..n { into[i] = e.out.byte(i) }
+        e.out.clear()
+        n
+    } ?? 0
+}
+
+@export("dj_free")
+pub fn dj_free(h: u64) -> bool { std.hot.try_box_drop<Engine>(h) }
+
+/// 1 when a download's first bytes fit the format its name claimed (0 MP3, 1 FLAC, 2 AIFF).
+@export("dj_signature")
+pub fn dj_signature(format: u32, head: [u8]) -> u32 {
+    let f: Format = if format == 0 { .Mp3 } else if format == 1 { .Flac } else { .Aiff }
+    if signature_matches(f, head) { 1 } else { 0 }
+}

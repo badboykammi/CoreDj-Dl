@@ -1,0 +1,100 @@
+namespace djcore
+
+/// One file offered by a peer. `None` means the peer did not say.
+pub struct Track {
+    pub user: str
+    pub path: str
+    /// The path exactly as the peer sent it, which a download request must repeat byte for byte.
+    pub raw: Vec<u8> = []
+    pub size: u64
+    pub format: Format
+    pub bitrate: Option<u32> = .None
+    pub bit_depth: Option<u32> = .None
+    pub sample_rate: Option<u32> = .None
+    pub secs: Option<u32> = .None
+    pub slot_free: bool = false
+    pub queue: u32 = 0
+    pub speed: u32 = 0
+}
+
+@derive(Copy, Eq, Show)
+pub enum Quality {
+    Any
+    High
+    Lossless
+}
+
+/// Never guesses: a missing bitrate is reported as unknown.
+pub fn quality_label(t: Track) -> str {
+    match t.format {
+        .Flac | .Aiff => {
+            let name = t.format.name()
+            match t.bit_depth {
+                .Some(b) => "$name · $b-bit · Lossless"
+                .None => "$name · Lossless"
+            }
+        }
+        .Mp3 => match t.bitrate {
+            .None => "MP3 · Bitrate unknown"
+            .Some(k) => {
+                let word = if k >= 320 { "High Quality" } else if k >= 192 { "Good Quality" } else { "Low Quality" }
+                "MP3 · $k kbps · $word"
+            }
+        }
+    }
+}
+
+pub fn passes(t: Track, q: Quality) -> bool {
+    match q {
+        .Any => true
+        .Lossless => t.format != .Mp3
+        .High => t.format != .Mp3 || (t.bitrate ?? 0) >= 320
+    }
+}
+
+/// How many query words appear in the path, ignoring ASCII case.
+pub fn relevance(t: Track, query: str) -> u64 {
+    let hay = std.text.ascii_lower_str(t.path)
+    let hits: u64 = 0
+    for w in std.text.ascii_lower_str(query).split(" ") {
+        if !w.is_empty() && hay.contains(w) { hits += 1 }
+    }
+    hits
+}
+
+/// False when the size can't hold the audio claimed: a stub, or a lossless file so small for its
+/// length that it was almost certainly made from a lossy one.
+priv fn plausible(t: Track) -> bool {
+    match t.format {
+        .Mp3 => t.size >= 500_000
+        .Flac | .Aiff => {
+            if t.size < 5_000_000 { return false }
+            match t.secs {
+                .Some(s) => s == 0 || t.size * 8 / s.to_u64() >= 350_000
+                .None => true
+            }
+        }
+    }
+}
+
+priv fn quality_points(t: Track) -> u64 {
+    if !plausible(t) { return 0 }
+    match t.format {
+        .Flac | .Aiff => 1000
+        .Mp3 => std.num.min((t.bitrate ?? 1).to_u64(), 999)
+    }
+}
+
+/// One number that sorts best first: query match, then quality, then a free slot, a short queue
+/// and speed. Each field has its own bits, so an earlier one always decides.
+pub fn score(t: Track, query: str) -> u64 {
+    let match_bits = std.num.min(relevance(t, query), 63) << 50
+    let slot: u64 = if t.slot_free { 1 } else { 0 }
+    let short_queue = 65_535 - std.num.min(t.queue.to_u64(), 65_535)
+    let speed = std.num.min((t.speed / 1024).to_u64(), 1_048_575)
+    match_bits | (quality_points(t) << 40) | (slot << 39) | (short_queue << 20) | speed
+}
+
+pub fn rank(mut ts: Vec<Track>, query: str) {
+    ts.sort_by { a, b => score(b, query).cmp(score(a, query)) }
+}
